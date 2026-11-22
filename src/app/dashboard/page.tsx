@@ -2,6 +2,7 @@ import { auth } from "@/auth";
 import { redirect } from "next/navigation";
 import { getSupabaseClient } from "@/lib/supabase";
 import { DashboardClient } from "./DashboardClient";
+import { Booking, SupabaseBookingRow } from "@/types";
 
 export default async function DashboardPage() {
   const session = await auth();
@@ -21,7 +22,8 @@ export default async function DashboardPage() {
     `)
     .order("start_time", { ascending: true });
 
-  const formattedBookings = (bookingsData || []).map((b: any) => ({
+  const rawBookings = (bookingsData || []) as SupabaseBookingRow[];
+  const formattedBookings: Booking[] = rawBookings.map((b: SupabaseBookingRow) => ({
     id: b.id,
     branchId: b.branch_id,
     staffId: b.staff_id,

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseClient } from "@/lib/supabase";
 import { updateWorkHourSchema, createTimeBlockSchema } from "@/lib/validation";
+import { WorkHour, TimeBlock, SupabaseWorkHourRow, SupabaseTimeBlockRow } from "@/types";
 
 export async function GET(request: NextRequest) {
   try {
@@ -36,7 +37,8 @@ export async function GET(request: NextRequest) {
     }
 
     // Adaptar formato a la estructura esperada por el cliente frontend (substring de horas "HH:MM:SS" -> "HH:MM")
-    const formattedWorkHours = (whData || []).map((wh: any) => ({
+    const rawWorkHours = (whData || []) as SupabaseWorkHourRow[];
+    const formattedWorkHours: WorkHour[] = rawWorkHours.map((wh: SupabaseWorkHourRow) => ({
       id: wh.id,
       staffId: wh.staff_id,
       dayOfWeek: wh.day_of_week,
@@ -45,7 +47,8 @@ export async function GET(request: NextRequest) {
       isActive: wh.is_active,
     }));
 
-    const formattedTimeBlocks = (tbData || []).map((tb: any) => ({
+    const rawTimeBlocks = (tbData || []) as SupabaseTimeBlockRow[];
+    const formattedTimeBlocks: TimeBlock[] = rawTimeBlocks.map((tb: SupabaseTimeBlockRow) => ({
       id: tb.id,
       staffId: tb.staff_id,
       startTime: tb.start_time,

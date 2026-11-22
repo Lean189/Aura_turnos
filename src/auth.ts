@@ -44,9 +44,19 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           return null;
         }
 
+        // En producción, bloquear credenciales de demostración y validar configuración
+        if (process.env.NODE_ENV === "production") {
+          if (!process.env.SUPABASE_JWT_SECRET) {
+            console.error("[Auth Security] SUPABASE_JWT_SECRET no está configurada en producción.");
+            throw new Error("Error de configuración de autenticación: clave de seguridad no disponible.");
+          }
+          console.warn("[Auth Security] Intento de acceso con credenciales de demostración bloqueado en producción.");
+          return null;
+        }
+
         const email = credentials.email as string;
 
-        // Mock para simular roles en el MVP
+        // Mock para simular roles en el MVP (solo activo en entorno de desarrollo)
         if (email.startsWith("admin@")) {
           return {
             id: "11111111-1111-1111-1111-111111111111",
@@ -65,7 +75,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           };
         }
 
-        // Cliente por defecto
+        // Cliente por defecto (solo desarrollo)
         return {
           id: "33333333-3333-3333-3333-333333333333",
           name: "Cliente Cosme",
@@ -83,15 +93,24 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         token.tenantId = user.tenantId;
         token.role = user.role;
 
-        // Firmar token JWT compatible con Supabase RLS
-        const supabaseJwtSecret = process.env.SUPABASE_JWT_SECRET || "fallback-secret-para-dev-123456789";
-        const payload = {
-          role: user.role,
-          tenantId: user.tenantId,
-          sub: user.id,
-          exp: Math.floor(Date.now() / 1000) + 60 * 60, // 1 hora de expiración
-        };
-        token.supabaseToken = jwt.sign(payload, supabaseJwtSecret);
+        // Validar y firmar token JWT para Supabase RLS sin secretos hardcodeados
+        const supabaseJwtSecret = process.env.SUPABASE_JWT_SECRET;
+
+        if (!supabaseJwtSecret) {
+          if (process.env.NODE_ENV === "production") {
+            throw new Error("Autenticación bloqueada: SUPABASE_JWT_SECRET no está configurada en producción.");
+          }
+          console.warn("[Auth Security] Advertencia: SUPABASE_JWT_SECRET no está configurada en desarrollo. No se emitirá supabaseToken.");
+        } else {
+          const payload = {
+            role: "authenticated",
+            user_role: user.role,
+            tenantId: user.tenantId,
+            sub: user.id,
+            exp: Math.floor(Date.now() / 1000) + 60 * 60, // 1 hora de expiración
+          };
+          token.supabaseToken = jwt.sign(payload, supabaseJwtSecret);
+        }
       }
       return token;
     },

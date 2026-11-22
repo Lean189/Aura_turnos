@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseClient } from "@/lib/supabase";
 import { createBookingSchema } from "@/lib/validation";
 import { AvailabilityService } from "@/lib/services/AvailabilityService";
+import { Booking, SupabaseBookingRow } from "@/types";
 
 // GET: Listar todas las reservas registradas en Supabase (filtradas por RLS)
 export async function GET() {
@@ -24,7 +25,8 @@ export async function GET() {
     }
 
     // Aplanar o transformar el formato para mantener compatibilidad con el dashboard frontend
-    const formattedBookings = (bookings || []).map((b: any) => ({
+    const rawBookings = (bookings || []) as SupabaseBookingRow[];
+    const formattedBookings: Booking[] = rawBookings.map((b: SupabaseBookingRow) => ({
       id: b.id,
       branchId: b.branch_id,
       staffId: b.staff_id,
@@ -80,10 +82,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "El servicio seleccionado no existe." }, { status: 400 });
     }
 
+    // 4. Pre-validación de reglas de negocio en Node.js
     const start = new Date(startTime);
-    const end = new Date(start.getTime() + service.duration_minutes * 60000);
-
-    // 4. Ejecutar validaciones de reglas de negocio
     const checkResult = await AvailabilityService.validateBookingCreation(
       staffId,
       serviceId,
@@ -94,73 +94,36 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: checkResult.error }, { status: 400 });
     }
 
-    // 5. Buscar o crear el registro del cliente en la base de datos
-    let customerId = "";
-    const { data: existingCustomer } = await supabase
-      .from("customers")
-      .select("id")
-      .eq("tenant_id", staff.tenant_id)
-      .eq("phone", phone)
-      .maybeSingle();
-
-    if (existingCustomer) {
-      customerId = existingCustomer.id;
-    } else {
-      const { data: newCustomer, error: custError } = await supabase
-        .from("customers")
-        .insert({
-          tenant_id: staff.tenant_id,
-          name: customerName,
-          phone: phone,
-          email: email || null
-        })
-        .select("id")
-        .single();
-
-      if (custError || !newCustomer) {
-        console.error("Error al registrar cliente en Supabase:", custError);
-        return NextResponse.json({ error: "Error al registrar la información del cliente." }, { status: 500 });
+    // 5. Creación atómica y segura mediante la RPC SECURITY DEFINER en PostgreSQL
+    // Maneja clientes concurrentes, resuelve RLS sin SELECT público y valida restricciones GiST
+    const { data: bookingResult, error: rpcError } = await supabase.rpc(
+      "create_public_booking",
+      {
+        p_staff_id: staffId,
+        p_service_id: serviceId,
+        p_start_time: start.toISOString(),
+        p_customer_name: customerName.trim(),
+        p_customer_phone: phone.trim(),
+        p_customer_email: email ? email.trim() : null,
       }
-      customerId = newCustomer.id;
+    );
+
+    if (rpcError) {
+      console.error("Error al crear reserva vía RPC:", rpcError);
+      const isConflict =
+        rpcError.code === "23P01" ||
+        rpcError.message?.includes("ya no está disponible") ||
+        rpcError.message?.includes("solapamiento") ||
+        rpcError.message?.includes("bloqueado");
+
+      return NextResponse.json(
+        { error: rpcError.message || "Error al procesar la reserva." },
+        { status: isConflict ? 409 : 400 }
+      );
     }
-
-    // 6. Insertar la reserva física en la tabla bookings
-    const { data: newBooking, error: bookingError } = await supabase
-      .from("bookings")
-      .insert({
-        tenant_id: staff.tenant_id,
-        branch_id: staff.branch_id,
-        customer_id: customerId,
-        staff_id: staffId,
-        service_id: serviceId,
-        status: "confirmed",
-        start_time: start.toISOString(),
-        end_time: end.toISOString(),
-        price_charged: service.price
-      })
-      .select("*")
-      .single();
-
-    if (bookingError || !newBooking) {
-      console.error("Error al crear la reserva en Supabase:", bookingError);
-      return NextResponse.json({ error: "El horario seleccionado ya no está disponible (solapamiento concurrente)." }, { status: 409 });
-    }
-
-    // Adaptar formato devuelto para compatibilidad
-    const formattedBooking = {
-      id: newBooking.id,
-      branchId: newBooking.branch_id,
-      staffId: newBooking.staff_id,
-      serviceId: newBooking.service_id,
-      customerName,
-      phone,
-      startTime: newBooking.start_time,
-      endTime: newBooking.end_time,
-      status: newBooking.status,
-    };
 
     return NextResponse.json(
-      { message: "Reserva confirmada con éxito.", booking: formattedBooking },
+      { message: "Reserva confirmada con éxito.", booking: bookingResult },
       { status: 201 }
     );
   } catch (error) {

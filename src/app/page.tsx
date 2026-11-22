@@ -14,20 +14,29 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { getAnonSupabaseClient } from "@/lib/supabase";
+import {
+  Branch,
+  Service,
+  Staff,
+  Booking,
+  SupabaseBranchRow,
+  SupabaseServiceRow,
+  SupabaseStaffRow,
+} from "@/types";
 
 export default function BookingPortal() {
   // Estado para datos remotos de Supabase
-  const [branchesList, setBranchesList] = useState<any[]>([]);
-  const [servicesList, setServicesList] = useState<any[]>([]);
-  const [staffList, setStaffList] = useState<any[]>([]);
+  const [branchesList, setBranchesList] = useState<Branch[]>([]);
+  const [servicesList, setServicesList] = useState<Service[]>([]);
+  const [staffList, setStaffList] = useState<Staff[]>([]);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
 
   // Estado para la sucursal seleccionada (Paso 0)
-  const [selectedBranch, setSelectedBranch] = useState<any | null>(null);
+  const [selectedBranch, setSelectedBranch] = useState<Branch | null>(null);
 
   // Estados de selección del turno
-  const [selectedService, setSelectedService] = useState<any | null>(null);
-  const [selectedStaff, setSelectedStaff] = useState<any | null>(null);
+  const [selectedService, setSelectedService] = useState<Service | null>(null);
+  const [selectedStaff, setSelectedStaff] = useState<Staff | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(new Date());
   const [selectedTimeSlot, setSelectedTimeSlot] = useState<string | null>(null);
 
@@ -43,7 +52,7 @@ export default function BookingPortal() {
 
   // Mensajes de error y modales
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [successBooking, setSuccessBooking] = useState<any | null>(null);
+  const [successBooking, setSuccessBooking] = useState<Booking | null>(null);
   const [isSuccessOpen, setIsSuccessOpen] = useState<boolean>(false);
 
   // Cargar información inicial desde Supabase
@@ -52,14 +61,16 @@ export default function BookingPortal() {
       setIsLoadingData(true);
       try {
         const supabase = getAnonSupabaseClient();
-        
+
         // 1. Cargar locales (branches)
         const { data: branches } = await supabase.from("branches").select("*");
-        setBranchesList(branches || []);
+        const rawBranches = (branches || []) as SupabaseBranchRow[];
+        setBranchesList(rawBranches);
 
         // 2. Cargar servicios activos
         const { data: srvs } = await supabase.from("services").select("*").eq("is_active", true);
-        const formattedServices = (srvs || []).map((s) => ({
+        const rawServices = (srvs || []) as SupabaseServiceRow[];
+        const formattedServices: Service[] = rawServices.map((s) => ({
           id: s.id,
           tenantId: s.tenant_id,
           name: s.name,
@@ -70,7 +81,8 @@ export default function BookingPortal() {
 
         // 3. Cargar profesionales activos
         const { data: staff } = await supabase.from("staff").select("*").eq("is_active", true);
-        const formattedStaff = (staff || []).map((st) => ({
+        const rawStaff = (staff || []) as SupabaseStaffRow[];
+        const formattedStaff: Staff[] = rawStaff.map((st) => ({
           id: st.id,
           branchId: st.branch_id,
           name: st.name,
@@ -86,7 +98,7 @@ export default function BookingPortal() {
   }, []);
 
   // Limpiar selecciones si se cambia de sucursal
-  const handleSelectBranch = (branch: any | null) => {
+  const handleSelectBranch = (branch: Branch | null) => {
     setSelectedBranch(branch);
     setSelectedService(null);
     setSelectedStaff(null);
@@ -184,7 +196,12 @@ export default function BookingPortal() {
 
   const formatTime = (isoString: string) => {
     const d = new Date(isoString);
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+    return d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: selectedBranch?.timezone || "America/Argentina/Buenos_Aires",
+    });
   };
 
   // Filtrar servicios y staff por la sucursal seleccionada
@@ -317,11 +334,10 @@ export default function BookingPortal() {
                   <button
                     key={srv.id}
                     onClick={() => setSelectedService(srv)}
-                    className={`flex flex-col text-left p-4 rounded-xl border transition-all duration-300 relative group ${
-                      selectedService?.id === srv.id
+                    className={`flex flex-col text-left p-4 rounded-xl border transition-all duration-300 relative group ${selectedService?.id === srv.id
                         ? "border-amber-400/60 bg-amber-400/5 shadow-[0_0_15px_rgba(251,191,36,0.05)]"
                         : "border-neutral-800 bg-neutral-950/40 hover:border-neutral-700 hover:bg-neutral-900/60"
-                    }`}
+                      }`}
                   >
                     <div className="flex justify-between items-start w-full mb-1">
                       <span className="font-medium text-neutral-200 group-hover:text-amber-300 transition-colors">
@@ -359,11 +375,10 @@ export default function BookingPortal() {
                     <button
                       key={stf.id}
                       onClick={() => setSelectedStaff(stf)}
-                      className={`flex items-center gap-4 text-left p-4 rounded-xl border transition-all duration-300 ${
-                        selectedStaff?.id === stf.id
+                      className={`flex items-center gap-4 text-left p-4 rounded-xl border transition-all duration-300 ${selectedStaff?.id === stf.id
                           ? "border-amber-400/60 bg-amber-400/5 shadow-[0_0_15px_rgba(251,191,36,0.05)]"
                           : "border-neutral-800 bg-neutral-950/40 hover:border-neutral-700 hover:bg-neutral-900/60"
-                      }`}
+                        }`}
                     >
                       <div className="w-12 h-12 rounded-full bg-neutral-800 border border-neutral-700 flex items-center justify-center text-lg font-bold text-neutral-300">
                         {stf.name[0]}
@@ -440,11 +455,10 @@ export default function BookingPortal() {
                             key={slot}
                             type="button"
                             onClick={() => setSelectedTimeSlot(slot)}
-                            className={`py-2 rounded-lg text-xs font-mono font-medium transition-all duration-200 border ${
-                              isSelected
+                            className={`py-2 rounded-lg text-xs font-mono font-medium transition-all duration-200 border ${isSelected
                                 ? "bg-amber-400 text-neutral-950 border-amber-400 font-semibold"
                                 : "bg-neutral-950/60 text-neutral-300 border-neutral-800 hover:border-neutral-700 hover:bg-neutral-900"
-                            }`}
+                              }`}
                           >
                             {formatTime(slot)}
                           </button>

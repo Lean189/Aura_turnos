@@ -25,6 +25,12 @@ export class AvailabilityService {
     
     if (srvError || !service) return [];
 
+    // Validar duración positiva entera
+    const durationMinutes = Number(service.duration_minutes);
+    if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
+      return [];
+    }
+
     // 2. Obtener datos de profesional
     const { data: staff, error: staffError } = await supabase
       .from("staff")
@@ -47,22 +53,22 @@ export class AvailabilityService {
     const noonLocal = combineDateAndTimeInTimezone(dateStr, "12:00", branch.timezone);
     const dayOfWeek = getLocalDateDayOfWeek(noonLocal, branch.timezone);
 
-    // 5. Buscar horario laboral de ese día
-    const { data: workHour, error: whError } = await supabase
+    // 5. Buscar horarios laborales de ese día (soporta bloques múltiples independientes)
+    const { data: workHours, error: whError } = await supabase
       .from("work_hours")
       .select("*")
       .eq("staff_id", staffId)
       .eq("day_of_week", dayOfWeek)
       .eq("is_active", true)
-      .maybeSingle();
+      .order("start_time", { ascending: true });
 
-    if (whError || !workHour) {
+    if (whError || !workHours || workHours.length === 0) {
       return []; // El profesional no trabaja o no está activo ese día
     }
 
-    // 6. Rango laboral del día en UTC
-    const workStart = combineDateAndTimeInTimezone(dateStr, workHour.start_time, branch.timezone);
-    const workEnd = combineDateAndTimeInTimezone(dateStr, workHour.end_time, branch.timezone);
+    // 6. Delimitar la jornada en UTC para consultar reservas y bloqueos
+    const firstBlockStart = combineDateAndTimeInTimezone(dateStr, workHours[0].start_time, branch.timezone);
+    const lastBlockEnd = combineDateAndTimeInTimezone(dateStr, workHours[workHours.length - 1].end_time, branch.timezone);
 
     // 7. Traer reservas activas y bloqueos de ese día para evitar solapamientos
     const { data: activeBookings } = await supabase
@@ -70,43 +76,51 @@ export class AvailabilityService {
       .select("start_time, end_time")
       .eq("staff_id", staffId)
       .not("status", "in", '("cancelled","no_show")')
-      .lt("start_time", workEnd.toISOString())
-      .gt("end_time", workStart.toISOString());
+      .lt("start_time", lastBlockEnd.toISOString())
+      .gt("end_time", firstBlockStart.toISOString());
 
     const { data: activeBlocks } = await supabase
       .from("time_blocks")
       .select("start_time, end_time")
       .eq("staff_id", staffId)
-      .lt("start_time", workEnd.toISOString())
-      .gt("end_time", workStart.toISOString());
+      .lt("start_time", lastBlockEnd.toISOString())
+      .gt("end_time", firstBlockStart.toISOString());
 
     const busyRanges = [
       ...(activeBookings || []).map(b => ({ start: new Date(b.start_time), end: new Date(b.end_time) })),
       ...(activeBlocks || []).map(tb => ({ start: new Date(tb.start_time), end: new Date(tb.end_time) }))
     ];
 
-    // 8. Generar slots potenciales cada 15 minutos
+    // 8. Generar los slots a partir del inicio de cada bloque laboral independientemente
+    // El intervalo (step) entre horarios ofrecidos es igual a la duración del servicio
     const availableSlots: string[] = [];
-    const durationMs = service.duration_minutes * 60000;
-    const stepMs = 15 * 60000;
+    const durationMs = durationMinutes * 60 * 1000;
+    const stepMs = durationMs;
 
-    let currentStart = new Date(workStart);
+    for (const workHour of workHours) {
+      const blockStart = combineDateAndTimeInTimezone(dateStr, workHour.start_time, branch.timezone);
+      const blockEnd = combineDateAndTimeInTimezone(dateStr, workHour.end_time, branch.timezone);
 
-    while (currentStart.getTime() + durationMs <= workEnd.getTime()) {
-      const currentEnd = new Date(currentStart.getTime() + durationMs);
+      let currentStart = new Date(blockStart);
 
-      // Comprobar colisión
-      const hasConflict = busyRanges.some(
-        busy => currentStart < busy.end && currentEnd > busy.start
-      );
+      // No ofrecer turnos cuyo horario de finalización supere el cierre del bloque laboral
+      while (currentStart.getTime() + durationMs <= blockEnd.getTime()) {
+        const currentEnd = new Date(currentStart.getTime() + durationMs);
 
-      const isPast = currentStart.getTime() <= Date.now();
+        // Excluir horarios que se superpongan con reservas existentes o bloqueos
+        const hasConflict = busyRanges.some(
+          busy => currentStart < busy.end && currentEnd > busy.start
+        );
 
-      if (!hasConflict && !isPast) {
-        availableSlots.push(currentStart.toISOString());
+        const isPast = currentStart.getTime() <= Date.now();
+
+        if (!hasConflict && !isPast) {
+          availableSlots.push(currentStart.toISOString());
+        }
+
+        // Avanzar el intervalo de la duración del servicio
+        currentStart = new Date(currentStart.getTime() + stepMs);
       }
-
-      currentStart = new Date(currentStart.getTime() + stepMs);
     }
 
     return availableSlots;
@@ -129,8 +143,14 @@ export class AvailabilityService {
       .eq("id", serviceId)
       .single();
     
-    if (srvError || !service) {
-      return { isValid: false, error: "El servicio seleccionado no existe." };
+    if (srvError || !service || !service.is_active) {
+      return { isValid: false, error: "El servicio seleccionado no existe o no está activo." };
+    }
+
+    // Validar duración positiva entera
+    const durationMinutes = Number(service.duration_minutes);
+    if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
+      return { isValid: false, error: "La duración del servicio es inválida." };
     }
 
     // 2. Obtener datos de profesional
@@ -140,8 +160,25 @@ export class AvailabilityService {
       .eq("id", staffId)
       .single();
 
-    if (staffError || !staff) {
-      return { isValid: false, error: "El profesional seleccionado no existe." };
+    if (staffError || !staff || !staff.is_active) {
+      return { isValid: false, error: "El profesional seleccionado no existe o no está activo." };
+    }
+
+    // 2.1 Verificar coincidencia de inquilino
+    if (staff.tenant_id !== service.tenant_id) {
+      return { isValid: false, error: "El servicio y el profesional no pertenecen al mismo establecimiento." };
+    }
+
+    // 2.2 Verificar relación profesional - servicio (staff_services)
+    const { data: staffServiceRel, error: relError } = await supabase
+      .from("staff_services")
+      .select("staff_id")
+      .eq("staff_id", staffId)
+      .eq("service_id", serviceId)
+      .maybeSingle();
+
+    if (relError || !staffServiceRel) {
+      return { isValid: false, error: "El profesional no brinda el servicio seleccionado." };
     }
 
     // 3. Obtener sucursal
@@ -155,37 +192,40 @@ export class AvailabilityService {
       return { isValid: false, error: "La sucursal del profesional no existe o es inválida." };
     }
 
-    const end = new Date(start.getTime() + service.duration_minutes * 60000);
+    const end = new Date(start.getTime() + durationMinutes * 60000);
 
     // 4. No reservar en el pasado
     if (start.getTime() <= Date.now()) {
       return { isValid: false, error: "No es posible reservar en el pasado." };
     }
 
-    // 5. Obtener día local e info laboral
+    // 5. Obtener día local e info laboral (soporta bloques múltiples)
     const localDateStr = getLocalDateString(start, branch.timezone);
     const dayOfWeek = getLocalDateDayOfWeek(start, branch.timezone);
 
-    const { data: workHour, error: whError } = await supabase
+    const { data: workHours, error: whError } = await supabase
       .from("work_hours")
       .select("*")
       .eq("staff_id", staffId)
       .eq("day_of_week", dayOfWeek)
       .eq("is_active", true)
-      .maybeSingle();
+      .order("start_time", { ascending: true });
 
-    if (whError || !workHour) {
+    if (whError || !workHours || workHours.length === 0) {
       return { isValid: false, error: "El profesional no trabaja el día de la cita solicitada." };
     }
 
-    // 6. Verificar rango horario de jornada
-    const workStart = combineDateAndTimeInTimezone(localDateStr, workHour.start_time, branch.timezone);
-    const workEnd = combineDateAndTimeInTimezone(localDateStr, workHour.end_time, branch.timezone);
+    // 6. Verificar si la reserva entra completamente en alguno de los bloques laborales
+    const fitsInAnyBlock = workHours.some(wh => {
+      const blockStart = combineDateAndTimeInTimezone(localDateStr, wh.start_time, branch.timezone);
+      const blockEnd = combineDateAndTimeInTimezone(localDateStr, wh.end_time, branch.timezone);
+      return start >= blockStart && end <= blockEnd;
+    });
 
-    if (start < workStart || end > workEnd) {
+    if (!fitsInAnyBlock) {
       return {
         isValid: false,
-        error: `El horario seleccionado está fuera de la jornada laboral del profesional para ese día (${workHour.start_time.substring(0, 5)} hs a ${workHour.end_time.substring(0, 5)} hs).`
+        error: "El horario seleccionado está fuera de la jornada laboral del profesional para ese día."
       };
     }
 

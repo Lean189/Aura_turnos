@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { signOut } from "next-auth/react";
-import { MockBooking, services, staffList, branchesList, MockWorkHour, MockTimeBlock } from "@/lib/mockDb";
+import { services, staffList, branchesList } from "@/lib/mockDb";
+import { Booking, WorkHour, TimeBlock } from "@/types";
 import { Button } from "@/components/ui/button";
 
 interface DashboardClientProps {
-  initialBookings: MockBooking[];
+  initialBookings: Booking[];
   user: {
     id: string;
     name?: string | null;
@@ -18,7 +19,7 @@ interface DashboardClientProps {
 
 export function DashboardClient({ initialBookings, user }: DashboardClientProps) {
   const [activeTab, setActiveTab] = useState<"bookings" | "config">("bookings");
-  const [bookingsList, setBookingsList] = useState<MockBooking[]>(initialBookings);
+  const [bookingsList, setBookingsList] = useState<Booking[]>(initialBookings);
   const [filterStaff, setFilterStaff] = useState<string>("all");
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
@@ -30,8 +31,8 @@ export function DashboardClient({ initialBookings, user }: DashboardClientProps)
   // Estados de configuración de agenda
   const initialConfigStaffId = user.role === "staff" ? matchedStaffProfile.id : staffList[0].id;
   const [configStaffId, setConfigStaffId] = useState<string>(initialConfigStaffId);
-  const [workHoursList, setWorkHoursList] = useState<MockWorkHour[]>([]);
-  const [timeBlocksList, setTimeBlocksList] = useState<MockTimeBlock[]>([]);
+  const [workHoursList, setWorkHoursList] = useState<WorkHour[]>([]);
+  const [timeBlocksList, setTimeBlocksList] = useState<TimeBlock[]>([]);
   const [isLoadingConfig, setIsLoadingConfig] = useState<boolean>(false);
   
   // Estados para nuevo bloqueo
@@ -40,16 +41,16 @@ export function DashboardClient({ initialBookings, user }: DashboardClientProps)
   const [blockEnd, setBlockEnd] = useState<string>("");
   const [blockReason, setBlockReason] = useState<string>("");
 
-  // Cargar configuración de agenda (Horarios y Bloqueos)
-  const fetchConfig = async () => {
+  // Cargar configuración de agenda (Horarios y Bloqueos) de manera reutilizable
+  const fetchConfig = useCallback(async (staffId: string) => {
     setIsLoadingConfig(true);
     try {
-      const res = await fetch(`/api/config?staffId=${configStaffId}`);
+      const res = await fetch(`/api/config?staffId=${staffId}`);
       if (res.ok) {
         const data = await res.json();
         // Ordenar horarios por día de la semana (Lunes a Domingo)
         // día 1=Lunes, ..., 6=Sábado, 0=Domingo
-        const sortedHours = (data.workHours || []).sort((a: MockWorkHour, b: MockWorkHour) => {
+        const sortedHours = (data.workHours || []).sort((a: WorkHour, b: WorkHour) => {
           const valA = a.dayOfWeek === 0 ? 7 : a.dayOfWeek;
           const valB = b.dayOfWeek === 0 ? 7 : b.dayOfWeek;
           return valA - valB;
@@ -62,13 +63,51 @@ export function DashboardClient({ initialBookings, user }: DashboardClientProps)
     } finally {
       setIsLoadingConfig(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (activeTab === "config") {
-      fetchConfig();
+    if (activeTab !== "config") return;
+
+    let isMounted = true;
+    const controller = new AbortController();
+
+    async function loadConfig() {
+      setIsLoadingConfig(true);
+      try {
+        const res = await fetch(`/api/config?staffId=${configStaffId}`, {
+          signal: controller.signal,
+        });
+        if (res.ok && isMounted) {
+          const data = await res.json();
+          const sortedHours = (data.workHours || []).sort((a: WorkHour, b: WorkHour) => {
+            const valA = a.dayOfWeek === 0 ? 7 : a.dayOfWeek;
+            const valB = b.dayOfWeek === 0 ? 7 : b.dayOfWeek;
+            return valA - valB;
+          });
+          setWorkHoursList(sortedHours);
+          setTimeBlocksList(data.timeBlocks || []);
+        }
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (isMounted) {
+          console.error("Error al cargar configuración:", err);
+        }
+      } finally {
+        if (isMounted) {
+          setIsLoadingConfig(false);
+        }
+      }
     }
-  }, [configStaffId, activeTab]);
+
+    void loadConfig();
+
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
+  }, [activeTab, configStaffId]);
 
   // Filtrar las reservas basadas en el profesional seleccionado
   const filteredBookings = bookingsList.filter((b) => {
@@ -119,7 +158,7 @@ export function DashboardClient({ initialBookings, user }: DashboardClientProps)
         alert("Horario laboral guardado con éxito.");
       } else {
         alert("Error al guardar el horario.");
-        fetchConfig(); // recargar
+        fetchConfig(configStaffId); // recargar
       }
     } catch (err) {
       console.error(err);
@@ -192,11 +231,17 @@ export function DashboardClient({ initialBookings, user }: DashboardClientProps)
     }
   };
 
-  const handleLocalHourChange = (whId: string, field: "startTime" | "endTime" | "isActive", value: any) => {
+  function handleLocalHourChange(whId: string, field: "isActive", value: boolean): void;
+  function handleLocalHourChange(whId: string, field: "startTime" | "endTime", value: string): void;
+  function handleLocalHourChange(
+    whId: string,
+    field: "startTime" | "endTime" | "isActive",
+    value: string | boolean
+  ) {
     setWorkHoursList((prev) =>
       prev.map((wh) => (wh.id === whId ? { ...wh, [field]: value } : wh))
     );
-  };
+  }
 
   const getDayName = (dayNum: number) => {
     const days = [
