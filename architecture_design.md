@@ -11,8 +11,8 @@ El sistema sigue una arquitectura moderna **Serverless-First** con renderizado h
 ```mermaid
 graph TD
     Client[Cliente Web / App - Next.js Client Components]
-    NextServer[Servidor Next.js 15 - Server Components & Actions]
-    Auth[Auth.js / NextAuth]
+    NextServer[Servidor Next.js 16 - Server Components & API Routes]
+    Auth[Supabase Auth / GoTrue + SSR]
     Supabase[Supabase Platform]
     DB[(PostgreSQL Database)]
     Queue[Cola de Notificaciones / Redis]
@@ -32,8 +32,8 @@ graph TD
     *   *Justificación:* El portal de reservas público (donde los clientes finales eligen turnos) se beneficia enormemente de la velocidad y el SEO que ofrecen los Server Components. Por el contrario, el dashboard del negocio requiere interactividad en tiempo real (calendarios interactivos). Next.js nos permite mezclar de manera fluida Server Components (para velocidad y SEO de la landing de reserva) con Client Components reactivos. Las Server Actions reducen el boilerplate de crear APIs REST tradicionales para cada mutación.
 *   **Tenencia Lógica (Single DB, Multi-Tenant vía Row-Level Security - RLS):**
     *   *Justificación:* Para un MVP escalable a SaaS, utilizar múltiples bases de datos físicas o esquemas por cliente añade una sobrecarga operativa y costos prohibitivos. La tenencia lógica con un campo `tenant_id` compartido y políticas de **Row-Level Security (RLS)** en PostgreSQL garantiza el aislamiento estricto de datos con costo de infraestructura cero por tenant adicional. RLS se ejecuta a nivel de motor de base de datos, evitando que un desarrollador olvide un `WHERE tenant_id = x` en la capa de aplicación.
-*   **Integración Auth.js (NextAuth) con Supabase RLS:**
-    *   *Justificación:* Auth.js nos da una flexibilidad absoluta para implementar OAuth (Google, Facebook) y Login con Passwordless (Magic Links) para clientes. Para comunicar la sesión de Auth.js a Supabase y respetar RLS, firmamos un token JWT de Supabase en el callback `jwt` de Auth.js utilizando la firma secreta de Supabase (`SUPABASE_JWT_SECRET`). Este JWT incluye el `tenant_id` y el `role` del usuario. Cuando el servidor de Next.js consulta a Supabase, pasa este JWT, permitiendo al motor de Postgres evaluar las políticas de RLS de forma nativa.
+*   **Integración Supabase Auth (`@supabase/ssr`) con Supabase RLS y Custom Access Token Hook:**
+    *   *Justificación:* La autenticación de usuarios internos se gestiona directamente mediante **Supabase Auth** con cookies HTTP SSR (`@supabase/ssr`) y validación en servidor (`supabase.auth.getUser()`). Un **Custom Access Token Hook** (`public.custom_access_token_hook`) vincula `auth.users.id` con `public.users.auth_user_id` e inyecta los claims `user_role`, `tenantId`, `app_user_id` y `branchId` únicamente para cuentas activas con invitación aceptada, permitiendo que PostgreSQL evalúe las políticas RLS de forma nativa.
 
 ---
 
@@ -135,7 +135,7 @@ CREATE TABLE branches (
 );
 CREATE INDEX idx_branches_tenant ON branches(tenant_id);
 
--- 3. Usuarios de la Plataforma (Auth.js compatible + Roles)
+-- 3. Usuarios de la Plataforma (vinculados a Supabase Auth mediante auth_user_id)
 CREATE TYPE user_role AS ENUM ('superadmin', 'admin', 'receptionist', 'staff', 'customer');
 
 CREATE TABLE users (
@@ -339,5 +339,5 @@ El diseño propuesto permite transicionar de un MVP local a un SaaS global con m
 
 *   **¿Por qué Tailwind y Shadcn UI?**
     *   *Enfoque MVP a SaaS:* Permite crear un sistema de diseño altamente personalizable y coherente desde el día uno. Dado que Shadcn UI copia el código fuente directamente en tu proyecto (`/components/ui`), podemos extender los componentes fácilmente para soportar múltiples temas visuales basados en la marca del tenant (inyectando variables CSS dinámicas basadas en `branding_color` del tenant de la BD).
-*   **¿Por qué Auth.js sobre Supabase Auth nativo en este stack?**
-    *   *Flexibilidad del Stack:* Auth.js (NextAuth) se integra de manera ideal con el ecosistema de Next.js 15 Middleware y nos otorga independencia si en el futuro decidimos cambiar el backend (por ejemplo, migrar de Supabase a un PostgreSQL auto-alojado en AWS RDS o Neon). Mantenemos la lógica de negocio y sesión unificada bajo estándares web y OAuth abiertos.
+*   **¿Por qué Supabase Auth + Custom Access Token Hook en este stack?**
+    *   *Cohesión con RLS y menor superficie de riesgo:* Integrar Supabase Auth mediante `@supabase/ssr` y un hook PostgreSQL elimina la firma manual de JWT en la aplicación y unifica recuperación de contraseñas, invitaciones administrativas (`SUPABASE_SERVICE_ROLE_KEY` solo en servidor) y verificación de identidad directamente con PostgreSQL y GoTrue.

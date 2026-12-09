@@ -6,6 +6,8 @@
 
 export type BookingStatus = "pending" | "confirmed" | "cancelled" | "completed" | "no_show";
 
+export type UserRole = "superadmin" | "admin" | "receptionist" | "staff" | "customer";
+
 export interface Branch {
   id: string;
   tenant_id?: string;
@@ -13,6 +15,7 @@ export interface Branch {
   name: string;
   address: string;
   timezone: string;
+  isActive?: boolean;
   created_at?: string;
 }
 
@@ -31,10 +34,26 @@ export interface Service {
 export interface Staff {
   id: string;
   branchId: string;
+  userId?: string | null;
   name: string;
   email?: string | null;
   phone?: string | null;
   isActive?: boolean;
+}
+
+export type InvitationStatus = "active" | "pending" | "revoked";
+
+export interface TenantUser {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  isActive: boolean;
+  branchId?: string | null;
+  authLinked?: boolean;
+  invitationStatus?: InvitationStatus;
+  invitedAt?: string | null;
 }
 
 export interface Booking {
@@ -47,6 +66,8 @@ export interface Booking {
   startTime: string; // ISO string
   endTime: string;   // ISO string
   status: BookingStatus | string;
+  notes?: string | null;
+  priceCharged?: number;
 }
 
 export interface WorkHour {
@@ -105,6 +126,13 @@ export interface SupabaseBookingRow {
   branches?: SupabaseBranchJoin | null;
 }
 
+// Fila devuelta por la RPC pública get_public_busy_slots (sin datos personales)
+export interface PublicBusySlotRow {
+  staff_id: string;
+  start_time: string;
+  end_time: string;
+}
+
 export interface SupabaseWorkHourRow {
   id: string;
   staff_id: string;
@@ -128,6 +156,21 @@ export interface SupabaseBranchRow {
   name: string;
   address: string;
   timezone: string;
+  is_active?: boolean;
+  created_at?: string;
+}
+
+export interface SupabaseUserRow {
+  id: string;
+  tenant_id: string | null;
+  email: string;
+  name: string;
+  role: UserRole;
+  is_active: boolean;
+  branch_id?: string | null;
+  auth_user_id?: string | null;
+  invitation_status?: InvitationStatus;
+  invited_at?: string | null;
   created_at?: string;
 }
 

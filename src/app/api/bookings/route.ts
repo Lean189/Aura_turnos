@@ -1,14 +1,30 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseClient } from "@/lib/supabase";
+import { getServerAuthContext } from "@/lib/auth/session";
+import { logServerError } from "@/lib/logger";
+import { getSupabaseClient } from "@/lib/supabase/server";
 import { createBookingSchema } from "@/lib/validation";
 import { AvailabilityService } from "@/lib/services/AvailabilityService";
 import { Booking, SupabaseBookingRow } from "@/types";
 
-// GET: Listar todas las reservas registradas en Supabase (filtradas por RLS)
+// GET: Listar reservas registradas en Supabase (filtradas por RLS y rol operativo)
 export async function GET() {
   try {
-    const supabase = await getSupabaseClient();
-    const { data: bookings, error } = await supabase
+    const authCtx = await getServerAuthContext();
+    if (authCtx.status === "unauthenticated") {
+      return NextResponse.json({ error: "No autorizado." }, { status: 401 });
+    }
+    if (authCtx.status === "inactive") {
+      return NextResponse.json({ error: "Tu cuenta de usuario ha sido desactivada." }, { status: 403 });
+    }
+    if (authCtx.status !== "authorized") {
+      return NextResponse.json({ error: "No tienes permisos para consultar reservas." }, { status: 403 });
+    }
+
+    const { user, supabase } = authCtx;
+    const effectiveRole = user.role;
+    const effectiveBranchId = user.branchId;
+
+    let query = supabase
       .from("bookings")
       .select(`
         *,
@@ -19,8 +35,25 @@ export async function GET() {
       `)
       .order("start_time", { ascending: true });
 
+    if (effectiveRole === "staff") {
+      const { data: staffProfile } = await supabase
+        .from("staff")
+        .select("id")
+        .eq("user_id", user.id)
+        .maybeSingle();
+
+      if (!staffProfile) {
+        return NextResponse.json({ bookings: [] });
+      }
+      query = query.eq("staff_id", staffProfile.id);
+    } else if (effectiveRole === "receptionist" && effectiveBranchId) {
+      query = query.eq("branch_id", effectiveBranchId);
+    }
+
+    const { data: bookings, error } = await query;
+
     if (error) {
-      console.error("Error al obtener reservas de Supabase:", error);
+      logServerError("GET /api/bookings consulta", error);
       return NextResponse.json({ error: "Error al consultar las reservas." }, { status: 500 });
     }
 
@@ -36,89 +69,120 @@ export async function GET() {
       startTime: b.start_time,
       endTime: b.end_time,
       status: b.status,
+      notes: b.notes,
+      priceCharged: Number(b.price_charged),
     }));
 
     return NextResponse.json({ bookings: formattedBookings });
   } catch (error) {
-    console.error("Error en GET /api/bookings:", error);
+    logServerError("GET /api/bookings inesperado", error);
     return NextResponse.json({ error: "Error interno del servidor." }, { status: 500 });
   }
 }
 
+const SAFE_RPC_VALIDATION_MESSAGES = new Set<string>([
+  "Parámetros obligatorios incompletos.",
+  "El nombre del cliente debe tener entre 2 y 255 caracteres.",
+  "El número de teléfono debe tener entre 6 y 50 caracteres.",
+  "El correo electrónico no tiene un formato válido.",
+  "No es posible reservar en el pasado.",
+  "El profesional seleccionado no existe o no está activo.",
+  "El profesional no pertenece a la sucursal seleccionada.",
+  "El establecimiento asociado no es válido.",
+  "La sucursal del profesional no existe.",
+  "La sucursal del profesional no existe o no está activa.",
+  "El servicio seleccionado no existe o no está activo.",
+  "La duración del servicio es inválida.",
+  "Inconsistencia entre establecimiento, sucursal, servicio y profesional.",
+  "El profesional seleccionado no brinda el servicio solicitado.",
+  "El horario seleccionado está fuera de la jornada laboral del profesional.",
+]);
+
 // POST: Crear una nueva reserva en Supabase con validación de RLS y reglas de negocio
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "El formato de la solicitud no es un JSON válido." },
+        { status: 400 }
+      );
+    }
+
     const supabase = await getSupabaseClient();
 
-    // 1. Validar campos con Zod
+    // 1. Validar campos de entrada con Zod
     const validation = createBookingSchema.safeParse(body);
     if (!validation.success) {
       const errorMsg = validation.error.issues.map((e) => e.message).join(" ");
       return NextResponse.json({ error: errorMsg }, { status: 400 });
     }
 
-    const { staffId, serviceId, customerName, phone, email, startTime } = validation.data;
+    const { branchId, staffId, serviceId, customerName, phone, email, startTime } = validation.data;
 
-    // 2. Obtener datos del profesional para hallar tenant_id y branch_id
-    const { data: staff, error: staffError } = await supabase
-      .from("staff")
-      .select("tenant_id, branch_id")
-      .eq("id", staffId)
-      .single();
-
-    if (staffError || !staff) {
-      return NextResponse.json({ error: "El profesional seleccionado no existe." }, { status: 400 });
-    }
-
-    // 3. Obtener precio y datos del servicio
-    const { data: service, error: srvError } = await supabase
-      .from("services")
-      .select("price, duration_minutes")
-      .eq("id", serviceId)
-      .single();
-
-    if (srvError || !service) {
-      return NextResponse.json({ error: "El servicio seleccionado no existe." }, { status: 400 });
-    }
-
-    // 4. Pre-validación de reglas de negocio en Node.js
+    // 2. Pre-validación de reglas de negocio y disponibilidad
     const start = new Date(startTime);
     const checkResult = await AvailabilityService.validateBookingCreation(
       staffId,
       serviceId,
-      start
+      start,
+      branchId
     );
 
     if (!checkResult.isValid) {
-      return NextResponse.json({ error: checkResult.error }, { status: 400 });
+      return NextResponse.json(
+        { error: checkResult.error || "Los datos de la reserva no son válidos." },
+        { status: checkResult.statusCode ?? 400 }
+      );
     }
 
-    // 5. Creación atómica y segura mediante la RPC SECURITY DEFINER en PostgreSQL
-    // Maneja clientes concurrentes, resuelve RLS sin SELECT público y valida restricciones GiST
+    // 3. Creación atómica y segura mediante la RPC SECURITY DEFINER en PostgreSQL
+    // Protegida por bloqueo transaccional y restricción física GiST (SQLSTATE 23P01)
     const { data: bookingResult, error: rpcError } = await supabase.rpc(
       "create_public_booking",
       {
         p_staff_id: staffId,
         p_service_id: serviceId,
         p_start_time: start.toISOString(),
-        p_customer_name: customerName.trim(),
-        p_customer_phone: phone.trim(),
-        p_customer_email: email ? email.trim() : null,
+        p_customer_name: customerName,
+        p_customer_phone: phone,
+        p_customer_email: email || null,
+        p_branch_id: branchId ?? null,
       }
     );
 
     if (rpcError) {
-      console.error("Error al crear reserva vía RPC:", rpcError);
-      const isConflict =
-        rpcError.code === "23P01" ||
-        rpcError.message?.includes("ya no está disponible") ||
-        rpcError.message?.includes("solapamiento") ||
-        rpcError.message?.includes("bloqueado");
+      // SQLSTATE 23P01: Violación de restricción de exclusión (solapamiento de reservas o bloqueo)
+      if (rpcError.code === "23P01") {
+        return NextResponse.json(
+          { error: "El horario seleccionado ya no está disponible." },
+          { status: 409 }
+        );
+      }
 
+      // SQLSTATE 22023 / 22P02: Errores controlados de validación de parámetros o negocio
+      if (rpcError.code === "22023") {
+        const safeMsg =
+          rpcError.message && SAFE_RPC_VALIDATION_MESSAGES.has(rpcError.message)
+            ? rpcError.message
+            : "Los datos proporcionados para la reserva no son válidos.";
+        return NextResponse.json({ error: safeMsg }, { status: 400 });
+      }
+
+      if (rpcError.code === "22P02") {
+        return NextResponse.json(
+          { error: "Los identificadores proporcionados no tienen un formato válido." },
+          { status: 400 }
+        );
+      }
+
+      // Cualquier otro error de base de datos o infraestructura se registra internamente sin exponerse
+      logServerError("POST /api/bookings create_public_booking", rpcError);
       return NextResponse.json(
-        { error: rpcError.message || "Error al procesar la reserva." },
-        { status: isConflict ? 409 : 400 }
+        { error: "Ocurrió un error al procesar la reserva." },
+        { status: 500 }
       );
     }
 
@@ -127,7 +191,7 @@ export async function POST(request: NextRequest) {
       { status: 201 }
     );
   } catch (error) {
-    console.error("Error al crear reserva:", error);
+    logServerError("POST /api/bookings inesperado", error);
     return NextResponse.json(
       { error: "Ocurrió un error interno del servidor." },
       { status: 500 }

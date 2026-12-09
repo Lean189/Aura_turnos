@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import Link from "next/link";
+import { es } from "react-day-picker/locale";
 import { Calendar } from "@/components/ui/calendar";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -24,12 +26,23 @@ import {
   SupabaseStaffRow,
 } from "@/types";
 
+interface StaffServiceRelation {
+  staff_id: string;
+  service_id: string;
+}
+
+interface ConfirmedBooking extends Booking {
+  priceCharged?: number;
+}
+
 export default function BookingPortal() {
   // Estado para datos remotos de Supabase
   const [branchesList, setBranchesList] = useState<Branch[]>([]);
   const [servicesList, setServicesList] = useState<Service[]>([]);
   const [staffList, setStaffList] = useState<Staff[]>([]);
+  const [staffServices, setStaffServices] = useState<StaffServiceRelation[]>([]);
   const [isLoadingData, setIsLoadingData] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Estado para la sucursal seleccionada (Paso 0)
   const [selectedBranch, setSelectedBranch] = useState<Branch | null>(null);
@@ -43,7 +56,10 @@ export default function BookingPortal() {
   // Estados de carga e interfaz
   const [availableSlots, setAvailableSlots] = useState<string[]>([]);
   const [isLoadingSlots, setIsLoadingSlots] = useState<boolean>(false);
+  const [slotsError, setSlotsError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const submitLockRef = useRef<boolean>(false);
 
   // Datos del formulario de contacto
   const [customerName, setCustomerName] = useState<string>("");
@@ -52,35 +68,47 @@ export default function BookingPortal() {
 
   // Mensajes de error y modales
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [successBooking, setSuccessBooking] = useState<Booking | null>(null);
+  const [successBooking, setSuccessBooking] = useState<ConfirmedBooking | null>(null);
   const [isSuccessOpen, setIsSuccessOpen] = useState<boolean>(false);
 
   // Cargar información inicial desde Supabase
   useEffect(() => {
     async function loadData() {
       setIsLoadingData(true);
+      setLoadError(null);
       try {
         const supabase = getAnonSupabaseClient();
 
-        // 1. Cargar locales (branches)
-        const { data: branches } = await supabase.from("branches").select("*");
+        const [
+          { data: branches, error: branchesErr },
+          { data: srvs, error: srvsErr },
+          { data: staff, error: staffErr },
+          { data: staffSrvRows, error: staffSrvErr },
+        ] = await Promise.all([
+          supabase.from("branches").select("*").order("name", { ascending: true }),
+          supabase.from("services").select("*").eq("is_active", true).order("name", { ascending: true }),
+          supabase.from("staff").select("*").eq("is_active", true).order("name", { ascending: true }),
+          supabase.from("staff_services").select("staff_id, service_id"),
+        ]);
+
+        if (branchesErr || srvsErr || staffErr || staffSrvErr) {
+          throw new Error("No pudimos cargar la información de la turnera.");
+        }
+
         const rawBranches = (branches || []) as SupabaseBranchRow[];
         setBranchesList(rawBranches);
 
-        // 2. Cargar servicios activos
-        const { data: srvs } = await supabase.from("services").select("*").eq("is_active", true);
         const rawServices = (srvs || []) as SupabaseServiceRow[];
         const formattedServices: Service[] = rawServices.map((s) => ({
           id: s.id,
           tenantId: s.tenant_id,
           name: s.name,
+          description: s.description,
           duration: s.duration_minutes,
           price: Number(s.price),
         }));
         setServicesList(formattedServices);
 
-        // 3. Cargar profesionales activos
-        const { data: staff } = await supabase.from("staff").select("*").eq("is_active", true);
         const rawStaff = (staff || []) as SupabaseStaffRow[];
         const formattedStaff: Staff[] = rawStaff.map((st) => ({
           id: st.id,
@@ -88,8 +116,11 @@ export default function BookingPortal() {
           name: st.name,
         }));
         setStaffList(formattedStaff);
+
+        setStaffServices((staffSrvRows || []) as StaffServiceRelation[]);
       } catch (err) {
         console.error("Error al inicializar datos:", err);
+        setLoadError("No se pudieron cargar las sucursales y servicios. Intenta recargar la página.");
       } finally {
         setIsLoadingData(false);
       }
@@ -97,68 +128,161 @@ export default function BookingPortal() {
     loadData();
   }, []);
 
-  // Limpiar selecciones si se cambia de sucursal
+  // Limpiar selecciones dependientes al cambiar de sucursal
   const handleSelectBranch = (branch: Branch | null) => {
     setSelectedBranch(branch);
     setSelectedService(null);
     setSelectedStaff(null);
     setSelectedTimeSlot(null);
     setAvailableSlots([]);
+    setSlotsError(null);
+    setErrorMessage(null);
   };
 
-  // Consultar disponibilidad al cambiar Servicio, Profesional o Fecha
-  useEffect(() => {
-    async function fetchAvailability() {
-      if (!selectedService || !selectedStaff || !selectedDate) {
+  // Limpiar selecciones dependientes al cambiar de servicio
+  const handleSelectService = (service: Service) => {
+    setSelectedService(service);
+    setSelectedTimeSlot(null);
+    setAvailableSlots([]);
+    setSlotsError(null);
+    setErrorMessage(null);
+
+    if (
+      selectedStaff &&
+      !staffServices.some((ss) => ss.staff_id === selectedStaff.id && ss.service_id === service.id)
+    ) {
+      setSelectedStaff(null);
+    }
+  };
+
+  // Limpiar horario seleccionado al cambiar de profesional
+  const handleSelectStaff = (staff: Staff) => {
+    setSelectedStaff(staff);
+    setSelectedTimeSlot(null);
+    setAvailableSlots([]);
+    setSlotsError(null);
+    setErrorMessage(null);
+  };
+
+  // Limpiar horario seleccionado al cambiar de fecha
+  const handleSelectDate = (date: Date | undefined) => {
+    setSelectedDate(date);
+    setSelectedTimeSlot(null);
+    setAvailableSlots([]);
+    setSlotsError(null);
+    setErrorMessage(null);
+  };
+
+  const formatDateParam = (date: Date): string => {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  };
+
+  // Consultar disponibilidad cuando cambie sucursal, servicio, profesional o fecha
+  const fetchAvailability = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!selectedBranch || !selectedService || !selectedStaff || !selectedDate) {
         setAvailableSlots([]);
         setSelectedTimeSlot(null);
+        setSlotsError(null);
         return;
       }
 
       setIsLoadingSlots(true);
-      setErrorMessage(null);
+      setSlotsError(null);
       setSelectedTimeSlot(null);
 
-      const offset = selectedDate.getTimezoneOffset();
-      const localDate = new Date(selectedDate.getTime() - offset * 60 * 1000);
-      const dateStr = localDate.toISOString().split("T")[0];
+      const dateStr = formatDateParam(selectedDate);
 
       try {
         const response = await fetch(
-          `/api/availability?staffId=${selectedStaff.id}&serviceId=${selectedService.id}&date=${dateStr}`
+          `/api/availability?staffId=${encodeURIComponent(selectedStaff.id)}&serviceId=${encodeURIComponent(selectedService.id)}&date=${encodeURIComponent(dateStr)}`,
+          { signal }
         );
         const data = await response.json();
 
+        if (signal?.aborted) return;
+
         if (response.ok) {
-          setAvailableSlots(data.slots || []);
+          const currentMs = Date.now();
+          setNowMs(currentMs);
+          const validSlots = ((data.slots || []) as string[]).filter(
+            (slot) => new Date(slot).getTime() > currentMs
+          );
+          setAvailableSlots(validSlots);
         } else {
-          setErrorMessage(data.error || "Error al obtener disponibilidad.");
+          setAvailableSlots([]);
+          setSlotsError(data.error || "No pudimos consultar los horarios disponibles.");
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         console.error(err);
-        setErrorMessage("Error de conexión al servidor.");
+        setAvailableSlots([]);
+        setSlotsError("Error de conexión al consultar disponibilidad.");
       } finally {
-        setIsLoadingSlots(false);
+        if (!signal?.aborted) {
+          setIsLoadingSlots(false);
+        }
       }
-    }
+    },
+    [selectedBranch, selectedService, selectedStaff, selectedDate]
+  );
 
-    fetchAvailability();
-  }, [selectedService, selectedStaff, selectedDate]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetchAvailability(controller.signal);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchAvailability]);
 
-  // Manejar el envío de la reserva
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  // Manejar el envío de la reserva evitando envíos duplicados
   const handleSubmitBooking = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!selectedService || !selectedStaff || !selectedDate || !selectedTimeSlot) {
-      setErrorMessage("Por favor, selecciona servicio, profesional, fecha y hora.");
+    if (submitLockRef.current || isSubmitting) {
       return;
     }
 
-    if (!customerName || !phone) {
-      setErrorMessage("Por favor, completa tu nombre y número de teléfono (WhatsApp).");
+    if (!selectedBranch || !selectedService || !selectedStaff || !selectedDate || !selectedTimeSlot) {
+      setErrorMessage("Por favor, selecciona sucursal, servicio, profesional, fecha y horario.");
       return;
     }
 
+    if (new Date(selectedTimeSlot).getTime() <= Date.now()) {
+      setErrorMessage("El horario seleccionado ya venció. Por favor, elige otro turno disponible.");
+      setSelectedTimeSlot(null);
+      fetchAvailability();
+      return;
+    }
+
+    const cleanName = customerName.trim();
+    const cleanPhone = phone.trim();
+    const cleanEmail = email.trim();
+
+    if (cleanName.length < 2) {
+      setErrorMessage("Por favor, ingresa tu nombre completo (mínimo 2 caracteres).");
+      return;
+    }
+
+    if (cleanPhone.length < 6) {
+      setErrorMessage("Por favor, ingresa un número de teléfono válido (mínimo 6 dígitos).");
+      return;
+    }
+
+    submitLockRef.current = true;
     setIsSubmitting(true);
     setErrorMessage(null);
 
@@ -167,11 +291,12 @@ export default function BookingPortal() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          branchId: selectedBranch.id,
           staffId: selectedStaff.id,
           serviceId: selectedService.id,
-          customerName,
-          phone,
-          email: email || undefined,
+          customerName: cleanName,
+          phone: cleanPhone,
+          email: cleanEmail || undefined,
           startTime: selectedTimeSlot,
         }),
       });
@@ -179,10 +304,18 @@ export default function BookingPortal() {
       const data = await response.json();
 
       if (response.ok) {
-        setSuccessBooking(data.booking);
+        setSuccessBooking(data.booking as ConfirmedBooking);
         setIsSuccessOpen(true);
         setSelectedTimeSlot(null);
         setAvailableSlots((prev) => prev.filter((slot) => slot !== selectedTimeSlot));
+      } else if (response.status === 409) {
+        setErrorMessage(
+          data.error || "El horario seleccionado ya no está disponible. Por favor, elige otro horario."
+        );
+        setSelectedTimeSlot(null);
+        await fetchAvailability();
+      } else if (response.status === 400) {
+        setErrorMessage(data.error || "Verifica los datos ingresados e intenta nuevamente.");
       } else {
         setErrorMessage(data.error || "Ocurrió un error al agendar tu cita.");
       }
@@ -190,23 +323,52 @@ export default function BookingPortal() {
       console.error(err);
       setErrorMessage("Error de conexión al procesar la reserva.");
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };
 
+  const activeTimezone = selectedBranch?.timezone || "America/Argentina/Buenos_Aires";
+
   const formatTime = (isoString: string) => {
     const d = new Date(isoString);
-    return d.toLocaleTimeString([], {
+    return d.toLocaleTimeString("es-AR", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-      timeZone: selectedBranch?.timezone || "America/Argentina/Buenos_Aires",
+      timeZone: activeTimezone,
     });
   };
 
-  // Filtrar servicios y staff por la sucursal seleccionada
-  const filteredServices = servicesList.filter((s) => s.tenantId === selectedBranch?.tenant_id);
-  const filteredStaffList = staffList.filter((stf) => stf.branchId === selectedBranch?.id);
+  const formatDateInBranchTz = (isoString: string) => {
+    const d = new Date(isoString);
+    return d.toLocaleDateString("es-AR", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: activeTimezone,
+    });
+  };
+
+  // Filtrar servicios y profesionales reales por la sucursal y relación staff_services
+  const branchStaff = staffList.filter((stf) => stf.branchId === selectedBranch?.id);
+  const branchStaffIds = new Set(branchStaff.map((stf) => stf.id));
+
+  const filteredServices = servicesList.filter((srv) => {
+    if (srv.tenantId !== selectedBranch?.tenant_id) return false;
+    if (staffServices.length === 0) return true;
+    return staffServices.some((ss) => ss.service_id === srv.id && branchStaffIds.has(ss.staff_id));
+  });
+
+  const filteredStaffList = selectedService
+    ? branchStaff.filter((stf) =>
+        staffServices.some((ss) => ss.staff_id === stf.id && ss.service_id === selectedService.id)
+      )
+    : branchStaff;
+
+  const visibleAvailableSlots = availableSlots.filter(
+    (slot) => new Date(slot).getTime() > nowMs
+  );
 
   if (isLoadingData) {
     return (
@@ -214,6 +376,23 @@ export default function BookingPortal() {
         <div className="text-center space-y-4">
           <div className="w-10 h-10 border-4 border-amber-400 border-t-transparent rounded-full animate-spin mx-auto" />
           <p className="text-xs text-neutral-400 uppercase tracking-widest font-mono animate-pulse">Cargando Turnera...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="min-h-screen bg-neutral-950 text-neutral-100 flex items-center justify-center px-4 font-sans">
+        <div className="max-w-md w-full bg-neutral-900/60 border border-red-500/30 rounded-2xl p-6 text-center space-y-4">
+          <p className="text-sm text-red-400">{loadError}</p>
+          <Button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="bg-amber-400 hover:bg-amber-300 text-neutral-950 font-semibold text-xs"
+          >
+            Reintentar
+          </Button>
         </div>
       </div>
     );
@@ -230,9 +409,17 @@ export default function BookingPortal() {
             <span className="text-2xl font-bold tracking-widest bg-gradient-to-r from-amber-200 via-amber-400 to-yellow-500 bg-clip-text text-transparent">
               AURA
             </span>
-            <span className="text-xs uppercase tracking-widest text-neutral-500 border border-neutral-800 rounded px-1.5 py-0.5">
-              SaaS Multi-Local
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs uppercase tracking-widest text-neutral-500 border border-neutral-800 rounded px-1.5 py-0.5 hidden sm:inline-block">
+                SaaS Multi-Local
+              </span>
+              <Link
+                href="/login"
+                className="text-[11px] text-neutral-400 hover:text-amber-400 border border-neutral-800 hover:border-amber-400/40 rounded px-2.5 py-1 transition-colors"
+              >
+                Acceso equipo
+              </Link>
+            </div>
           </div>
         </header>
 
@@ -248,7 +435,7 @@ export default function BookingPortal() {
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6 w-full max-w-3xl">
             {branchesList.map((branch) => {
-              const isBarber = branch.id === "br-barberia";
+              const isBarber = branch.name.toLowerCase().includes("vibra") || branch.name.toLowerCase().includes("barber");
               return (
                 <button
                   key={branch.id}
@@ -288,7 +475,7 @@ export default function BookingPortal() {
 
   // VISTA 2: Paso a paso dentro de la Sucursal Seleccionada
   return (
-    <div className="min-h-screen bg-neutral-950 text-neutral-100 font-sans antialiased selection:bg-amber-400 selection:text-neutral-900 relative">
+    <div className="min-h-screen bg-neutral-950 text-neutral-100 font-sans antialiased selection:bg-amber-400 selection:text-neutral-900 relative overflow-x-clip">
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,rgba(251,191,36,0.08),transparent_50%)] pointer-events-none" />
 
       <header className="border-b border-neutral-900 bg-neutral-950/80 backdrop-blur-md sticky top-0 z-40">
@@ -309,17 +496,25 @@ export default function BookingPortal() {
               Cambiar local
             </button>
           </div>
-          <div className="text-xs text-neutral-500 font-mono hidden sm:block">
-            {selectedBranch.address}
+          <div className="flex items-center gap-4">
+            <div className="text-xs text-neutral-500 font-mono hidden sm:block">
+              {selectedBranch.address}
+            </div>
+            <Link
+              href="/login"
+              className="text-[11px] text-neutral-400 hover:text-amber-400 border border-neutral-800 hover:border-amber-400/40 rounded px-2.5 py-1 transition-colors shrink-0"
+            >
+              Acceso equipo
+            </Link>
           </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-10 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+      <main className="max-w-6xl mx-auto px-4 py-6 lg:py-10 relative z-10">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 lg:gap-8">
 
           {/* Columna Izquierda: Configuración del Turno */}
-          <div className="lg:col-span-2 space-y-8">
+          <div className="lg:col-span-2 space-y-6 lg:space-y-8 min-w-0">
 
             {/* Paso 1: Servicios de la Sucursal */}
             <section className="bg-neutral-900/40 border border-neutral-900 rounded-2xl p-6 backdrop-blur-sm relative overflow-hidden">
@@ -333,7 +528,8 @@ export default function BookingPortal() {
                 {filteredServices.map((srv) => (
                   <button
                     key={srv.id}
-                    onClick={() => setSelectedService(srv)}
+                    type="button"
+                    onClick={() => handleSelectService(srv)}
                     className={`flex flex-col text-left p-4 rounded-xl border transition-all duration-300 relative group ${selectedService?.id === srv.id
                         ? "border-amber-400/60 bg-amber-400/5 shadow-[0_0_15px_rgba(251,191,36,0.05)]"
                         : "border-neutral-800 bg-neutral-950/40 hover:border-neutral-700 hover:bg-neutral-900/60"
@@ -345,7 +541,7 @@ export default function BookingPortal() {
                       </span>
                     </div>
                     <p className="text-xs text-neutral-400 mb-4 leading-relaxed">
-                      Servicio especializado diseñado para ofrecerte el mejor resultado en tu local preferido.
+                      {srv.description || "Servicio especializado diseñado para ofrecerte el mejor resultado en tu local preferido."}
                     </p>
                     <div className="flex justify-between items-center w-full mt-auto pt-2 border-t border-neutral-900/60 text-xs">
                       <span className="text-neutral-400 flex items-center gap-1 font-mono">
@@ -370,11 +566,12 @@ export default function BookingPortal() {
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredStaffList.map((stf) => {
-                  const isBarber = stf.branchId === "br-barberia";
+                  const isBarber = selectedBranch.name.toLowerCase().includes("vibra") || selectedBranch.name.toLowerCase().includes("barber");
                   return (
                     <button
                       key={stf.id}
-                      onClick={() => setSelectedStaff(stf)}
+                      type="button"
+                      onClick={() => handleSelectStaff(stf)}
                       className={`flex items-center gap-4 text-left p-4 rounded-xl border transition-all duration-300 ${selectedStaff?.id === stf.id
                           ? "border-amber-400/60 bg-amber-400/5 shadow-[0_0_15px_rgba(251,191,36,0.05)]"
                           : "border-neutral-800 bg-neutral-950/40 hover:border-neutral-700 hover:bg-neutral-900/60"
@@ -408,23 +605,28 @@ export default function BookingPortal() {
 
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                 {/* Calendario */}
-                <div className="md:col-span-6 bg-neutral-950/50 rounded-xl border border-neutral-800 p-2 flex justify-center">
+                <div className="md:col-span-6 bg-neutral-950/50 rounded-xl border border-neutral-800 p-2 flex justify-center min-w-0 max-w-full overflow-x-auto">
                   <Calendar
                     mode="single"
+                    locale={{ ...es, code: "es-AR" }}
                     selected={selectedDate}
-                    onSelect={setSelectedDate}
+                    onSelect={handleSelectDate}
                     className="rounded-md border-0 bg-transparent text-neutral-200"
-                    disabled={(date) => date.getTime() < new Date().setHours(0, 0, 0, 0)}
+                    disabled={(date) => {
+                      const today = new Date();
+                      today.setHours(0, 0, 0, 0);
+                      return date.getTime() < today.getTime();
+                    }}
                   />
                 </div>
 
                 {/* Horarios */}
-                <div className="md:col-span-6 space-y-4">
+                <div className="md:col-span-6 space-y-4 min-w-0">
                   <h3 className="text-sm font-medium text-neutral-300">
                     Horarios Disponibles para el{" "}
                     <span className="text-amber-400">
                       {selectedDate
-                        ? selectedDate.toLocaleDateString([], { day: "numeric", month: "short" })
+                        ? selectedDate.toLocaleDateString("es-AR", { day: "numeric", month: "short" })
                         : "día seleccionado"}
                     </span>
                   </h3>
@@ -432,29 +634,43 @@ export default function BookingPortal() {
                   {isLoadingSlots ? (
                     <div className="flex flex-col items-center justify-center py-10 space-y-3">
                       <div className="w-6 h-6 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
-                      <span className="text-xs text-neutral-500 font-mono">Buscando slots...</span>
+                      <span className="text-xs text-neutral-500 font-mono">Buscando horarios...</span>
                     </div>
                   ) : !selectedService || !selectedStaff ? (
-                    <div className="text-center py-10 border border-dashed border-neutral-800 rounded-xl bg-neutral-950/20">
+                    <div className="text-center py-10 border border-dashed border-neutral-800 rounded-xl bg-neutral-950/20 px-4">
                       <p className="text-xs text-neutral-500">
                         Selecciona primero el servicio y profesional para ver disponibilidad.
                       </p>
                     </div>
-                  ) : availableSlots.length === 0 ? (
-                    <div className="text-center py-10 border border-dashed border-amber-500/20 rounded-xl bg-amber-500/5">
+                  ) : slotsError ? (
+                    <div className="text-center py-8 px-4 border border-dashed border-red-500/30 rounded-xl bg-red-950/20 space-y-2">
+                      <p className="text-xs text-red-400">{slotsError}</p>
+                      <button
+                        type="button"
+                        onClick={() => fetchAvailability()}
+                        className="text-[11px] text-amber-400 underline underline-offset-2"
+                      >
+                        Reintentar
+                      </button>
+                    </div>
+                  ) : visibleAvailableSlots.length === 0 ? (
+                    <div className="text-center py-10 border border-dashed border-amber-500/20 rounded-xl bg-amber-500/5 px-4">
                       <p className="text-xs text-amber-400/80">
                         No hay turnos disponibles para esta fecha. Intenta con otro día.
                       </p>
                     </div>
                   ) : (
-                    <div className="grid grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
-                      {availableSlots.map((slot) => {
+                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+                      {visibleAvailableSlots.map((slot) => {
                         const isSelected = selectedTimeSlot === slot;
                         return (
                           <button
                             key={slot}
                             type="button"
-                            onClick={() => setSelectedTimeSlot(slot)}
+                            onClick={() => {
+                              setSelectedTimeSlot(slot);
+                              setErrorMessage(null);
+                            }}
                             className={`py-2 rounded-lg text-xs font-mono font-medium transition-all duration-200 border ${isSelected
                                 ? "bg-amber-400 text-neutral-950 border-amber-400 font-semibold"
                                 : "bg-neutral-950/60 text-neutral-300 border-neutral-800 hover:border-neutral-700 hover:bg-neutral-900"
@@ -472,38 +688,38 @@ export default function BookingPortal() {
           </div>
 
           {/* Columna Derecha: Confirmación de Cita */}
-          <div>
-            <div className="bg-neutral-900/40 border border-neutral-900 rounded-2xl p-6 sticky top-24 backdrop-blur-sm">
-              <h2 className="text-lg font-semibold tracking-wide text-neutral-200 mb-6 pb-2 border-b border-neutral-800">
+          <div className="min-w-0">
+            <div className="bg-neutral-900/40 border border-neutral-900 rounded-2xl p-5 sm:p-6 static lg:sticky lg:top-24 backdrop-blur-sm">
+              <h2 className="text-lg font-semibold tracking-wide text-neutral-200 mb-4 sm:mb-6 pb-2 border-b border-neutral-800">
                 Resumen de la Cita
               </h2>
 
-              <div className="space-y-4 mb-6">
-                <div className="flex justify-between text-xs">
-                  <span className="text-neutral-500">Local:</span>
-                  <span className="font-medium text-neutral-300">{selectedBranch.name}</span>
+              <div className="space-y-3 sm:space-y-4 mb-5 sm:mb-6">
+                <div className="flex justify-between items-start gap-3 text-xs">
+                  <span className="text-neutral-500 shrink-0">Local:</span>
+                  <span className="font-medium text-neutral-300 text-right break-words">{selectedBranch.name}</span>
                 </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-neutral-500">Servicio:</span>
-                  <span className="font-medium text-neutral-300 text-right">
+                <div className="flex justify-between items-start gap-3 text-xs">
+                  <span className="text-neutral-500 shrink-0">Servicio:</span>
+                  <span className="font-medium text-neutral-300 text-right break-words">
                     {selectedService ? selectedService.name.split(" (")[0] : "No seleccionado"}
                   </span>
                 </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-neutral-500">Profesional:</span>
-                  <span className="font-medium text-neutral-300">
+                <div className="flex justify-between items-start gap-3 text-xs">
+                  <span className="text-neutral-500 shrink-0">Profesional:</span>
+                  <span className="font-medium text-neutral-300 text-right break-words">
                     {selectedStaff ? selectedStaff.name : "No seleccionado"}
                   </span>
                 </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-neutral-500">Fecha:</span>
-                  <span className="font-medium text-neutral-300">
-                    {selectedDate ? selectedDate.toLocaleDateString([], { dateStyle: "long" }) : "No seleccionado"}
+                <div className="flex justify-between items-start gap-3 text-xs">
+                  <span className="text-neutral-500 shrink-0">Fecha:</span>
+                  <span className="font-medium text-neutral-300 text-right break-words">
+                    {selectedDate ? selectedDate.toLocaleDateString("es-AR", { dateStyle: "long" }) : "No seleccionado"}
                   </span>
                 </div>
-                <div className="flex justify-between text-xs">
-                  <span className="text-neutral-500">Horario:</span>
-                  <span className="font-medium text-amber-400 font-mono">
+                <div className="flex justify-between items-start gap-3 text-xs">
+                  <span className="text-neutral-500 shrink-0">Horario:</span>
+                  <span className="font-medium text-amber-400 font-mono text-right">
                     {selectedTimeSlot ? formatTime(selectedTimeSlot) + " hs" : "No seleccionado"}
                   </span>
                 </div>
@@ -607,32 +823,57 @@ export default function BookingPortal() {
           </DialogHeader>
 
           {successBooking && (
-            <div className="p-4 bg-neutral-950 rounded-xl border border-neutral-800 space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Local:</span>
-                <span className="font-medium text-neutral-300">{selectedBranch.name}</span>
+            <div className="p-4 bg-neutral-950 rounded-xl border border-neutral-800 space-y-2.5 text-xs">
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Local:</span>
+                <span className="font-medium text-neutral-300 text-right">{selectedBranch.name}</span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Código de Turno:</span>
-                <span className="font-semibold text-neutral-300 font-mono uppercase">{successBooking.id}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Cliente:</span>
-                <span className="font-medium text-neutral-300">{successBooking.customerName}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Especialista:</span>
-                <span className="font-medium text-neutral-300">
-                  {staffList.find((s) => s.id === successBooking.staffId)?.name}
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Código de Turno:</span>
+                <span className="font-semibold text-neutral-300 font-mono uppercase text-right break-all">
+                  {successBooking.id}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-neutral-500">Fecha y Hora:</span>
-                <span className="font-medium text-amber-400 font-mono">
-                  {new Date(successBooking.startTime).toLocaleDateString([], { day: "numeric", month: "short" })}{" "}
-                  - {formatTime(successBooking.startTime)} hs
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Servicio:</span>
+                <span className="font-medium text-neutral-300 text-right">
+                  {servicesList.find((s) => s.id === successBooking.serviceId)?.name || "Servicio reservado"}
                 </span>
               </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Especialista:</span>
+                <span className="font-medium text-neutral-300 text-right">
+                  {staffList.find((s) => s.id === successBooking.staffId)?.name || "Profesional asignado"}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Cliente:</span>
+                <span className="font-medium text-neutral-300 text-right">{successBooking.customerName}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Teléfono:</span>
+                <span className="font-medium text-neutral-300 font-mono text-right">{successBooking.phone}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Fecha:</span>
+                <span className="font-medium text-neutral-300 text-right">
+                  {formatDateInBranchTz(successBooking.startTime)}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-neutral-500 shrink-0">Horario:</span>
+                <span className="font-medium text-amber-400 font-mono text-right">
+                  {formatTime(successBooking.startTime)} - {formatTime(successBooking.endTime)} hs
+                </span>
+              </div>
+              {typeof successBooking.priceCharged === "number" && (
+                <div className="flex justify-between gap-3 pt-2 border-t border-neutral-800/80">
+                  <span className="text-neutral-400 font-medium shrink-0">Total:</span>
+                  <span className="font-bold text-amber-400 font-mono">
+                    ${Number(successBooking.priceCharged).toFixed(2)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

@@ -23,6 +23,7 @@
 # misc
 .DS_Store
 *.pem
+Captura de pantalla 2026-06-22 120513.png
 
 # debug
 npm-debug.log*

@@ -1,4 +1,5 @@
-import { getSupabaseClient } from "@/lib/supabase";
+import { getSupabaseClient } from "@/lib/supabase/server";
+import { PublicBusySlotRow } from "@/types";
 import {
   combineDateAndTimeInTimezone,
   getLocalDateDayOfWeek,
@@ -21,9 +22,9 @@ export class AvailabilityService {
       .from("services")
       .select("*")
       .eq("id", serviceId)
-      .single();
+      .maybeSingle();
     
-    if (srvError || !service) return [];
+    if (srvError || !service || !service.is_active) return [];
 
     // Validar duración positiva entera
     const durationMinutes = Number(service.duration_minutes);
@@ -36,18 +37,18 @@ export class AvailabilityService {
       .from("staff")
       .select("*")
       .eq("id", staffId)
-      .single();
+      .maybeSingle();
 
-    if (staffError || !staff) return [];
+    if (staffError || !staff || !staff.is_active || staff.tenant_id !== service.tenant_id) return [];
 
     // 3. Obtener sucursal para huso horario
     const { data: branch, error: branchError } = await supabase
       .from("branches")
       .select("*")
       .eq("id", staff.branch_id)
-      .single();
+      .maybeSingle();
 
-    if (branchError || !branch) return [];
+    if (branchError || !branch || branch.is_active === false || branch.tenant_id !== staff.tenant_id) return [];
 
     // 4. Determinar día de la semana en el local
     const noonLocal = combineDateAndTimeInTimezone(dateStr, "12:00", branch.timezone);
@@ -70,14 +71,16 @@ export class AvailabilityService {
     const firstBlockStart = combineDateAndTimeInTimezone(dateStr, workHours[0].start_time, branch.timezone);
     const lastBlockEnd = combineDateAndTimeInTimezone(dateStr, workHours[workHours.length - 1].end_time, branch.timezone);
 
-    // 7. Traer reservas activas y bloqueos de ese día para evitar solapamientos
-    const { data: activeBookings } = await supabase
-      .from("bookings")
-      .select("start_time, end_time")
-      .eq("staff_id", staffId)
-      .not("status", "in", '("cancelled","no_show")')
-      .lt("start_time", lastBlockEnd.toISOString())
-      .gt("end_time", firstBlockStart.toISOString());
+    // 7. Traer franjas ocupadas (RPC segura, sin datos personales) y bloqueos del día
+    const { data: activeBookings, error: busyError } = await supabase.rpc("get_public_busy_slots", {
+      p_branch_id: staff.branch_id,
+      p_staff_id: staffId,
+      p_range_start: firstBlockStart.toISOString(),
+      p_range_end: lastBlockEnd.toISOString(),
+    });
+
+    if (busyError) return [];
+    const busySlots = (activeBookings || []) as PublicBusySlotRow[];
 
     const { data: activeBlocks } = await supabase
       .from("time_blocks")
@@ -87,7 +90,7 @@ export class AvailabilityService {
       .gt("end_time", firstBlockStart.toISOString());
 
     const busyRanges = [
-      ...(activeBookings || []).map(b => ({ start: new Date(b.start_time), end: new Date(b.end_time) })),
+      ...busySlots.map(b => ({ start: new Date(b.start_time), end: new Date(b.end_time) })),
       ...(activeBlocks || []).map(tb => ({ start: new Date(tb.start_time), end: new Date(tb.end_time) }))
     ];
 
@@ -132,8 +135,9 @@ export class AvailabilityService {
   static async validateBookingCreation(
     staffId: string,
     serviceId: string,
-    start: Date
-  ): Promise<{ isValid: boolean; error?: string }> {
+    start: Date,
+    branchId?: string
+  ): Promise<{ isValid: boolean; error?: string; statusCode?: 400 | 409 | 500 }> {
     const supabase = await getSupabaseClient();
 
     // 1. Obtener datos de servicio
@@ -141,16 +145,20 @@ export class AvailabilityService {
       .from("services")
       .select("*")
       .eq("id", serviceId)
-      .single();
-    
-    if (srvError || !service || !service.is_active) {
-      return { isValid: false, error: "El servicio seleccionado no existe o no está activo." };
+      .maybeSingle();
+
+    if (srvError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar el servicio seleccionado." };
+    }
+
+    if (!service || !service.is_active) {
+      return { isValid: false, statusCode: 400, error: "El servicio seleccionado no existe o no está activo." };
     }
 
     // Validar duración positiva entera
     const durationMinutes = Number(service.duration_minutes);
     if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
-      return { isValid: false, error: "La duración del servicio es inválida." };
+      return { isValid: false, statusCode: 400, error: "La duración del servicio es inválida." };
     }
 
     // 2. Obtener datos de profesional
@@ -158,15 +166,23 @@ export class AvailabilityService {
       .from("staff")
       .select("*")
       .eq("id", staffId)
-      .single();
+      .maybeSingle();
 
-    if (staffError || !staff || !staff.is_active) {
-      return { isValid: false, error: "El profesional seleccionado no existe o no está activo." };
+    if (staffError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar el profesional seleccionado." };
+    }
+
+    if (!staff || !staff.is_active) {
+      return { isValid: false, statusCode: 400, error: "El profesional seleccionado no existe o no está activo." };
+    }
+
+    if (branchId && staff.branch_id !== branchId) {
+      return { isValid: false, statusCode: 400, error: "El profesional no pertenece a la sucursal seleccionada." };
     }
 
     // 2.1 Verificar coincidencia de inquilino
     if (staff.tenant_id !== service.tenant_id) {
-      return { isValid: false, error: "El servicio y el profesional no pertenecen al mismo establecimiento." };
+      return { isValid: false, statusCode: 400, error: "El servicio y el profesional no pertenecen al mismo establecimiento." };
     }
 
     // 2.2 Verificar relación profesional - servicio (staff_services)
@@ -177,26 +193,34 @@ export class AvailabilityService {
       .eq("service_id", serviceId)
       .maybeSingle();
 
-    if (relError || !staffServiceRel) {
-      return { isValid: false, error: "El profesional no brinda el servicio seleccionado." };
+    if (relError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar la asignación del servicio." };
     }
 
-    // 3. Obtener sucursal
+    if (!staffServiceRel) {
+      return { isValid: false, statusCode: 400, error: "El profesional no brinda el servicio seleccionado." };
+    }
+
+    // 3. Obtener sucursal y verificar correspondencia de inquilino
     const { data: branch, error: branchError } = await supabase
       .from("branches")
       .select("*")
       .eq("id", staff.branch_id)
-      .single();
+      .maybeSingle();
 
-    if (branchError || !branch) {
-      return { isValid: false, error: "La sucursal del profesional no existe o es inválida." };
+    if (branchError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar la sucursal del profesional." };
+    }
+
+    if (!branch || branch.is_active === false || branch.tenant_id !== staff.tenant_id) {
+      return { isValid: false, statusCode: 400, error: "La sucursal del profesional no existe o no está activa." };
     }
 
     const end = new Date(start.getTime() + durationMinutes * 60000);
 
     // 4. No reservar en el pasado
     if (start.getTime() <= Date.now()) {
-      return { isValid: false, error: "No es posible reservar en el pasado." };
+      return { isValid: false, statusCode: 400, error: "No es posible reservar en el pasado." };
     }
 
     // 5. Obtener día local e info laboral (soporta bloques múltiples)
@@ -211,8 +235,12 @@ export class AvailabilityService {
       .eq("is_active", true)
       .order("start_time", { ascending: true });
 
-    if (whError || !workHours || workHours.length === 0) {
-      return { isValid: false, error: "El profesional no trabaja el día de la cita solicitada." };
+    if (whError) {
+      return { isValid: false, statusCode: 500, error: "Error al consultar el horario laboral del profesional." };
+    }
+
+    if (!workHours || workHours.length === 0) {
+      return { isValid: false, statusCode: 400, error: "El profesional no trabaja el día de la cita solicitada." };
     }
 
     // 6. Verificar si la reserva entra completamente en alguno de los bloques laborales
@@ -225,25 +253,25 @@ export class AvailabilityService {
     if (!fitsInAnyBlock) {
       return {
         isValid: false,
+        statusCode: 400,
         error: "El horario seleccionado está fuera de la jornada laboral del profesional para ese día."
       };
     }
 
-    // 7. Verificar solapamiento con otras reservas en Supabase
-    const { data: overlappingBookings, error: bOverlapError } = await supabase
-      .from("bookings")
-      .select("id")
-      .eq("staff_id", staffId)
-      .not("status", "in", '("cancelled","no_show")')
-      .lt("start_time", end.toISOString())
-      .gt("end_time", start.toISOString());
+    // 7. Verificar solapamiento con otras reservas mediante la RPC segura de franjas ocupadas
+    const { data: overlappingBookings, error: bOverlapError } = await supabase.rpc("get_public_busy_slots", {
+      p_branch_id: staff.branch_id,
+      p_staff_id: staffId,
+      p_range_start: start.toISOString(),
+      p_range_end: end.toISOString(),
+    });
 
     if (bOverlapError) {
-      return { isValid: false, error: "Error al validar solapamiento de reservas." };
+      return { isValid: false, statusCode: 500, error: "Error al validar disponibilidad de la agenda." };
     }
 
     if (overlappingBookings && overlappingBookings.length > 0) {
-      return { isValid: false, error: "El horario ya está reservado por otra cita." };
+      return { isValid: false, statusCode: 409, error: "El horario seleccionado ya no está disponible." };
     }
 
     // 8. Verificar solapamiento con bloqueos administrativos
@@ -255,13 +283,144 @@ export class AvailabilityService {
       .gt("end_time", start.toISOString());
 
     if (blockOverlapError) {
-      return { isValid: false, error: "Error al validar bloqueos de agenda." };
+      return { isValid: false, statusCode: 500, error: "Error al validar disponibilidad de la agenda." };
     }
 
     if (overlappingBlocks && overlappingBlocks.length > 0) {
-      return { isValid: false, error: "El horario seleccionado está bloqueado por motivos administrativos." };
+      return { isValid: false, statusCode: 409, error: "El horario seleccionado ya no está disponible." };
     }
 
     return { isValid: true };
+  }
+
+  /**
+   * Valida la reprogramación de una reserva existente excluyendo su propio ID.
+   */
+  static async validateBookingReschedule(
+    bookingId: string,
+    staffId: string,
+    serviceId: string,
+    newStart: Date
+  ): Promise<{ isValid: boolean; newEnd?: Date; error?: string; statusCode?: 400 | 409 | 500 }> {
+    const supabase = await getSupabaseClient();
+
+    const { data: service, error: srvError } = await supabase
+      .from("services")
+      .select("duration_minutes, is_active, tenant_id")
+      .eq("id", serviceId)
+      .maybeSingle();
+
+    if (srvError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar el servicio del turno." };
+    }
+
+    if (!service || !service.is_active) {
+      return { isValid: false, statusCode: 400, error: "El servicio del turno no existe o está inactivo." };
+    }
+
+    const durationMinutes = Number(service.duration_minutes);
+    if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
+      return { isValid: false, statusCode: 400, error: "La duración del servicio es inválida." };
+    }
+
+    const { data: staff, error: staffError } = await supabase
+      .from("staff")
+      .select("branch_id, tenant_id, is_active")
+      .eq("id", staffId)
+      .maybeSingle();
+
+    if (staffError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar el profesional del turno." };
+    }
+
+    if (!staff || !staff.is_active) {
+      return { isValid: false, statusCode: 400, error: "El profesional no está activo." };
+    }
+
+    const { data: branch, error: branchError } = await supabase
+      .from("branches")
+      .select("timezone, tenant_id, is_active")
+      .eq("id", staff.branch_id)
+      .maybeSingle();
+
+    if (branchError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar la sucursal." };
+    }
+
+    if (!branch || branch.is_active === false || branch.tenant_id !== staff.tenant_id) {
+      return { isValid: false, statusCode: 400, error: "La sucursal del profesional no está activa o es inválida." };
+    }
+
+    if (newStart.getTime() <= Date.now()) {
+      return { isValid: false, statusCode: 400, error: "No es posible reprogramar un turno en el pasado." };
+    }
+
+    const newEnd = new Date(newStart.getTime() + durationMinutes * 60000);
+    const localDateStr = getLocalDateString(newStart, branch.timezone);
+    const dayOfWeek = getLocalDateDayOfWeek(newStart, branch.timezone);
+
+    const { data: workHours, error: whError } = await supabase
+      .from("work_hours")
+      .select("start_time, end_time")
+      .eq("staff_id", staffId)
+      .eq("day_of_week", dayOfWeek)
+      .eq("is_active", true)
+      .order("start_time", { ascending: true });
+
+    if (whError) {
+      return { isValid: false, statusCode: 500, error: "Error al consultar la jornada laboral." };
+    }
+
+    if (!workHours || workHours.length === 0) {
+      return { isValid: false, statusCode: 400, error: "El profesional no trabaja el día seleccionado." };
+    }
+
+    const fitsInAnyBlock = workHours.some((wh) => {
+      const blockStart = combineDateAndTimeInTimezone(localDateStr, wh.start_time, branch.timezone);
+      const blockEnd = combineDateAndTimeInTimezone(localDateStr, wh.end_time, branch.timezone);
+      return newStart >= blockStart && newEnd <= blockEnd;
+    });
+
+    if (!fitsInAnyBlock) {
+      return {
+        isValid: false,
+        statusCode: 400,
+        error: "El nuevo horario está fuera de la jornada laboral del profesional.",
+      };
+    }
+
+    const { data: overlappingBookings, error: bOverlapError } = await supabase
+      .from("bookings")
+      .select("id")
+      .eq("staff_id", staffId)
+      .neq("id", bookingId)
+      .not("status", "in", '("cancelled","no_show")')
+      .lt("start_time", newEnd.toISOString())
+      .gt("end_time", newStart.toISOString());
+
+    if (bOverlapError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar disponibilidad de la agenda." };
+    }
+
+    if (overlappingBookings && overlappingBookings.length > 0) {
+      return { isValid: false, statusCode: 409, error: "El horario seleccionado ya no está disponible." };
+    }
+
+    const { data: overlappingBlocks, error: blockOverlapError } = await supabase
+      .from("time_blocks")
+      .select("id")
+      .eq("staff_id", staffId)
+      .lt("start_time", newEnd.toISOString())
+      .gt("end_time", newStart.toISOString());
+
+    if (blockOverlapError) {
+      return { isValid: false, statusCode: 500, error: "Error al verificar bloqueos de agenda." };
+    }
+
+    if (overlappingBlocks && overlappingBlocks.length > 0) {
+      return { isValid: false, statusCode: 409, error: "El horario seleccionado está bloqueado." };
+    }
+
+    return { isValid: true, newEnd };
   }
 }
